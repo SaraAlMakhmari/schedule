@@ -2941,6 +2941,14 @@ function sendChat(){
   input.value='';
   renderChat();
   scrubJunkEvents();
+  // Rambles (several plans in one message) go straight to the cloud agent.
+  // The regex shortcuts below only understand one command at a time and
+  // would grab the first keyword they see and drop the rest.
+  if(agentWorkerUrl() && !/BEGIN:VCALENDAR/i.test(text) && isRamble(text)){
+    state.pendingAsk=null;
+    sendToAgent(text, true);
+    return;
+  }
   if(looksLikeReschedule(text) || /^(change|move|reschedule)\b/i.test(text)){
     state.pendingAsk=null;
     var moved=applyReschedule(text);
@@ -2989,9 +2997,13 @@ function sendChat(){
       return;
     }
   }
-  state.chatLog.push({role:'assistant', text:'', thinking:true, thinkLabel:'Thinking'});
+  sendToAgent(text, false);
+}
+
+function sendToAgent(text, ramble){
+  state.chatLog.push({role:'assistant', text:'', thinking:true, thinkLabel:ramble?'Planning':'Thinking'});
   startThinkAnim();
-  callPlannerLLM(text).then(function(reply){
+  callPlannerLLM(text, ramble).then(function(reply){
     stopThinkAnim();
     if(isCannedPlannerSpeak(reply)) reply=personableFallback(text, reply);
     state.chatLog[state.chatLog.length-1]={role:'assistant', text:reply};
@@ -3000,9 +3012,22 @@ function sendChat(){
   }).catch(function(err){
     stopThinkAnim();
     var fallback=rambleParse(text, true) || personableFallback(text, err.message);
+    if(ramble) fallback='(Agent unreachable: '+err.message+') '+fallback;
     state.chatLog[state.chatLog.length-1]={role:'assistant', text:fallback};
     saveState(); refreshAll();
   });
+}
+
+// A ramble = a long message, or several sentences / clauses that each carry
+// their own plan ("gym tmrw, also move study to fri, and cancel the meeting").
+function isRamble(text){
+  var t=normalizeChat(text);
+  if(t.length>=160) return true;
+  var parts=t.split(/[.!?;\n]+|,\s*(?:and|also|then|plus|but)\b|\b(?:and then|also|oh and|plus|actually)\b/i)
+    .filter(function(s){ return s.trim().length>=10; });
+  if(parts.length>=3) return true;
+  if(parts.length>=2 && t.length>=70) return true;
+  return false;
 }
 
 function looksLikeDirectScheduleTalk(text){
@@ -3061,7 +3086,7 @@ function plannerSchema(){
   return 'Return ONLY minified JSON: {"think":string,"reply":string,"ask":null|{"kind":"duration"|"when"|"who"|"where"|"leaveFrom"|"home"|"aboutWhat","topic":string},"actions":[...same ops as before...]} '.replace('[...same ops as before...]','[{"op":"skip"|"move"|"add"|"update"|"remove"|"regenerate"|"rhythm"|"expense"|"assignment"|"home"|"remember"|"forget","eventTitleMatch"?:string,"day"?:string,"date"?:string,"due"?:string,"start"?:string,"end"?:string,"title"?:string,"type"?:string,"online"?:boolean,"who"?:string,"place"?:string,"cost"?:number,"amount"?:number,"note"?:string,"wake"?:string,"sleep"?:string,"days"?:string[],"recur"?:string,"needsCommute"?:boolean,"hours"?:number,"sessions"?:number,"sessionMins"?:number,"homePlace"?:string}]')+'You are a personable scheduling friend for Sara (Science Tokyo), not a form. reply must sound like a text: contractions, one clear question if anything is missing. NEVER say “What’s going on the week? Say it however you want.” Hi/hello → greet, mention today if there are events, ask what’s up. Recurring Mon/Wed classes in the snapshot ARE real — do not say the week is empty of class. Change/move/reschedule updates the existing block; NEVER add a title like “Change Class 6pm”. Meeting + time, unknown purpose → still remember the time, ask what it’s for, title like Meeting: Yap or Study for quiz. Quiz/exam rambles → study blocks + due, NEVER a title like “Quiz Is Needed About Work”. '+plannerContext()+'\nRULES: (1) think first. (2) Corrections update. (3) Ask, don’t invent times. (4) Place in listed gaps. (5) Online: meeting, no commute.';
 }
 
-function applyPlannerJSON(textOut, spokenReply, userText){
+function applyPlannerJSON(textOut, spokenReply, userText, ramble){
   var parsed;
   if(textOut && typeof textOut==='object') parsed=textOut;
   else {
@@ -3074,12 +3099,23 @@ function applyPlannerJSON(textOut, spokenReply, userText){
   }
   var actions=parsed.actions||[];
   var ask=parsed.ask||null;
-  actions=gateActions(filterGuessedAdds(actions, ask), userText||'');
-  if(classifyIntent(userText||'').kind==='clear'){
-    return handleIntent(userText)||clearNamedDays(daysToClearFromText(userText));
+  if(ramble){
+    // A ramble mixes many intents, so don't gate actions by one guessed intent.
+    // Only drop adds whose title is just her sentence, or that have no time/length at all.
+    actions=actions.filter(function(a){
+      if(!a || !a.op) return false;
+      if(a.op!=='add') return true;
+      if(titleLooksLikeUtterance(a.title||a.eventTitleMatch||'', userText)) return false;
+      return !!(a.start || a.hours || a.sessionMins || a.sessions);
+    });
+  } else {
+    actions=gateActions(filterGuessedAdds(actions, ask), userText||'');
+    if(classifyIntent(userText||'').kind==='clear'){
+      return handleIntent(userText)||clearNamedDays(daysToClearFromText(userText));
+    }
   }
   applyActions(actions);
-  var kind=classifyIntent(userText||'').kind;
+  var kind=ramble ? 'add' : classifyIntent(userText||'').kind;
   if(state.pendingAsk && state.pendingAsk.kind==='recurWeeks' && state.pendingAsk.draft){
     return recurAskLine(state.pendingAsk.draft.title);
   }
@@ -3206,7 +3242,7 @@ function updateAgentHint(){
   el.textContent=url ? ('Using '+url) : 'No worker URL yet. Paste the workers.dev address from wrangler deploy.';
 }
 
-function callAgentWorker(userText){
+function callAgentWorker(userText, ramble){
   var url=agentWorkerUrl();
   var history=[];
   (state.chatLog||[]).slice(-12).forEach(function(m){
@@ -3219,24 +3255,24 @@ function callAgentWorker(userText){
     headers:{'content-type':'application/json'},
     body: JSON.stringify({
       message:userText,
-      intent: classifyIntent(userText).kind,
+      intent: ramble ? 'ramble' : classifyIntent(userText).kind,
       history:history,
       snapshot:plannerContext()
     })
   }).then(function(r){
     return r.json().then(function(data){
       if(!r.ok) throw new Error(data.error||('Worker '+r.status));
-      return applyPlannerJSON(data, null, userText);
+      return applyPlannerJSON(data, null, userText, ramble);
     });
   });
 }
 
-function callPlannerLLM(userText){
+function callPlannerLLM(userText, ramble){
   startThinkAnim();
   if(!agentWorkerUrl()){
     return Promise.reject(new Error('No agent worker URL. Settings → paste the workers.dev address, then Save.'));
   }
-  return callAgentWorker(userText);
+  return callAgentWorker(userText, ramble);
 }
 
 function applyActions(actions){

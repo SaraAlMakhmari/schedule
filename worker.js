@@ -1,4 +1,4 @@
-import { SYSTEM_PROMPT, RESPONSE_SCHEMA } from '../agent/brain.js';
+import { SYSTEM_PROMPT, RESPONSE_SCHEMA } from './brain.js';
 
 function corsHeaders(origin) {
   return {
@@ -73,7 +73,7 @@ export default {
           contents: contents,
           generationConfig: {
             temperature: 0.35,
-            maxOutputTokens: 1400,
+            maxOutputTokens: 4096,
             responseMimeType: 'application/json',
             responseSchema: RESPONSE_SCHEMA
           }
